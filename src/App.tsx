@@ -5,7 +5,7 @@ import { Footer } from './components/layout/Footer';
 import { Toast } from './components/common/Toast';
 import { VendorAccessGate } from './components/vendor/VendorAccessGate';
 import { VendorAssistantChat } from './components/vendor/VendorAssistantChat';
-import { AdminSubscriptionsPanel } from './components/admin/AdminSubscriptionsPanel';
+import { AdminConsole } from './components/admin/AdminConsole';
 import { AuthModal } from './pages/public/AuthModal';
 import { HomePage } from './pages/public/HomePage';
 import { AboutPage } from './pages/public/AboutPage';
@@ -20,7 +20,6 @@ import {
 import { PublicStorePage } from './pages/storefront/PublicStorePage';
 import { MarketplacePage } from './pages/public/MarketplacePage';
 import { VendorDashboard } from './pages/vendor/VendorDashboard';
-import { AdminDashboard } from './pages/admin/AdminDashboard';
 import { RegisterPage } from './pages/auth/RegisterPage';
 import { LoginPage } from './pages/auth/LoginPage';
 import { AuthCallbackPage } from './pages/auth/AuthCallbackPage';
@@ -68,9 +67,7 @@ const AppContent: React.FC = () => {
         </header>
 
         <main className="flex-1">
-          {/* Panneau d'abonnements puis console d'administration */}
-          <AdminSubscriptionsPanel />
-          <AdminDashboard />
+          <AdminConsole />
         </main>
 
         <Toast />
