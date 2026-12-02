@@ -10,13 +10,15 @@ import { GoogleGenAI } from '@google/genai';
  *
  * Vitesse : réflexion du modèle réduite ("low"), réponse affichée en direct (streaming), vérification de
  * session et données de contexte gardées en mémoire quelques dizaines de secondes.
+ * Fiabilité : nouvel essai automatique si le service Gemini est surchargé, puis modèles de secours ;
+ * le message d'erreur affiché correspond à la VRAIE cause (détail complet dans la fenêtre du serveur).
  *
  * Variables d'environnement : GEMINI_API_KEY (obligatoire), GEMINI_MODEL (facultatif).
  */
 
 type ChatMsg = { role: 'user' | 'model'; content: string };
 
-const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-2.5-flash'];
+const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'];
 
 class AiError extends Error {
   status: number;
@@ -33,6 +35,8 @@ function modelCandidates(): string[] {
 
 const isPlaceholder = (value?: string): boolean =>
   !value || /votre[-_ ]|your[-_ ]|exemple|example|xxxx|<.*>/i.test(value.trim());
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // Configuration d'une requête : réflexion réduite pour des réponses beaucoup plus rapides
 function buildConfig(model: string, system: string, json: boolean, withThinking: boolean): any {
@@ -55,57 +59,101 @@ function getClient(): GoogleGenAI {
     throw new AiError(
       503,
       'L\u2019assistant IA est hors ligne : la clé GEMINI_API_KEY n\u2019est pas configurée sur le serveur (fichier .env). Créez-la dans Google AI Studio, ajoutez-la au fichier .env, puis relancez le serveur.'
-    );
+  );
   }
   return new GoogleGenAI({ apiKey: apiKey as string });
 }
 
-function isFatalForAllModels(msg: string): boolean {
-  return /API key|API_KEY|permission|PERMISSION|UNAUTHENTICATED|401|403|quota|RESOURCE_EXHAUSTED|429/i.test(msg);
+/* -------------------------------------------------------------------------- */
+/* Classement des erreurs de l'API Gemini                                      */
+/* -------------------------------------------------------------------------- */
+type ErrKind = 'fatal' | 'transient' | 'notfound' | 'other';
+
+function classify(msg: string): ErrKind {
+  if (/API key|API_KEY|permission|PERMISSION|UNAUTHENTICATED|\b401\b|\b403\b|quota|RESOURCE_EXHAUSTED|\b429\b/i.test(msg)) return 'fatal';
+  if (/\b50[0-4]\b|UNAVAILABLE|overload|high demand|INTERNAL|DEADLINE|timed? ?out|fetch failed|ECONN|ENOTFOUND|socket|network/i.test(msg)) return 'transient';
+  if (/NOT_FOUND|\b404\b|is not found|not supported for/i.test(msg)) return 'notfound';
+  return 'other';
 }
 
-function mapAiError(lastErr: any): AiError {
-  const raw = String(lastErr?.message || lastErr || 'erreur inconnue');
-  console.error('[IA] échec de l\u2019appel Gemini :', raw.slice(0, 400));
-  if (/API key|API_KEY|UNAUTHENTICATED|401|403|permission/i.test(raw)) {
-    return new AiError(502, 'La clé GEMINI_API_KEY est refusée par Google (invalide, désactivée ou sans accès). Vérifiez-la dans Google AI Studio.');
-  }
-  if (/quota|429|RESOURCE_EXHAUSTED/i.test(raw)) {
+function fatalError(msg: string): AiError {
+  if (/quota|RESOURCE_EXHAUSTED|\b429\b/i.test(msg)) {
     return new AiError(429, 'Le quota de l\u2019API Gemini est atteint pour le moment. Réessayez dans quelques minutes.');
   }
-  if (/not found|404|NOT_FOUND/i.test(raw)) {
-    return new AiError(502, 'Aucun des modèles Gemini configurés n\u2019est disponible. Renseignez GEMINI_MODEL dans le fichier .env avec un modèle valide.');
-  }
+  return new AiError(502, 'La clé GEMINI_API_KEY est refusée par Google (invalide, désactivée ou sans accès). Vérifiez-la dans Google AI Studio.');
+}
+
+// Erreur survenue en cours de réponse (streaming déjà commencé)
+function mapStreamError(err: any): AiError {
+  const msg = String(err?.message || err || 'erreur inconnue');
+  console.error('[IA] interruption pendant la réponse :', msg.slice(0, 300));
+  const kind = classify(msg);
+  if (kind === 'fatal') return fatalError(msg);
+  if (kind === 'transient') return new AiError(503, 'Le service Gemini est momentanément surchargé ou injoignable. Réessayez dans quelques secondes.');
   return new AiError(502, 'Le moteur d\u2019IA n\u2019a pas répondu correctement. Réessayez dans un instant.');
+}
+
+/**
+ * Essaie le modèle principal (avec nouvel essai si le service est surchargé), puis les modèles de secours.
+ * Si tout échoue, l'erreur renvoyée décrit la VRAIE cause (et non l'erreur du dernier modèle essayé).
+ */
+async function withModels<T>(attempt: (model: string, withThinking: boolean) => Promise<T>): Promise<T> {
+  const errors: { model: string; kind: ErrKind; msg: string }[] = [];
+
+  for (const model of modelCandidates()) {
+    let withThinking = true;
+    for (let tryNo = 0; tryNo < 3; tryNo++) {
+      try {
+        return await attempt(model, withThinking);
+      } catch (err: any) {
+        const msg = String(err?.message || err);
+        const kind = classify(msg);
+        console.warn(`[IA] ${model} (essai ${tryNo + 1}/3) : ${kind} — ${msg.slice(0, 260)}`);
+
+        if (kind === 'fatal') throw fatalError(msg);
+
+        // Le réglage de réflexion est refusé par ce modèle : on réessaie sans ce réglage
+        if (withThinking && /thinking/i.test(msg)) {
+          withThinking = false;
+          continue;
+        }
+
+        // Service momentanément surchargé : petite pause, puis nouvel essai sur le MÊME modèle
+        if (kind === 'transient' && tryNo < 2) {
+          await sleep(700 * (tryNo + 1));
+          continue;
+        }
+
+        errors.push({ model, kind, msg });
+        break;
+      }
+    }
+  }
+
+  console.error('[IA] tous les modèles ont échoué :', errors.map((e) => `${e.model}=${e.kind}`).join(', '));
+
+  if (errors.length > 0 && errors.every((e) => e.kind === 'notfound')) {
+    throw new AiError(502, 'Aucun des modèles Gemini configurés n\u2019est disponible. Renseignez GEMINI_MODEL dans le fichier .env avec un modèle valide.');
+  }
+  if (errors.some((e) => e.kind === 'transient')) {
+    throw new AiError(503, 'Le service Gemini est momentanément surchargé ou injoignable. Réessayez dans quelques secondes.');
+  }
+  throw new AiError(502, 'Le moteur d\u2019IA n\u2019a pas répondu correctement. Réessayez dans un instant.');
 }
 
 /** Appel classique (réponse complète). */
 async function callGemini(opts: { system: string; messages: ChatMsg[]; json?: boolean }): Promise<string> {
   const ai = getClient();
-  let lastErr: any = null;
-
-  for (const model of modelCandidates()) {
-    for (const withThinking of [true, false]) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: opts.messages.map((m) => ({ role: m.role, parts: [{ text: m.content }] })),
-          config: buildConfig(model, opts.system, Boolean(opts.json), withThinking)
-        });
-        const text = (response.text || '').trim();
-        if (text) return text;
-        lastErr = new Error('Réponse vide');
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = String(err?.message || err);
-        if (isFatalForAllModels(msg)) throw mapAiError(err);
-        if (withThinking && /thinking/i.test(msg)) continue; // réessai sans réglage de réflexion
-        break;
-      }
-    }
-  }
-  throw mapAiError(lastErr);
+  return withModels(async (model, withThinking) => {
+    const response = await ai.models.generateContent({
+      model,
+      contents: opts.messages.map((m) => ({ role: m.role, parts: [{ text: m.content }] })),
+      config: buildConfig(model, opts.system, Boolean(opts.json), withThinking)
+    });
+    const text = (response.text || '').trim();
+    if (!text) throw new Error('Réponse vide');
+    return text;
+  });
 }
 
 /** Ouvre une réponse en continu : renvoie le premier morceau de texte et la suite. */
@@ -115,36 +163,22 @@ async function openGeminiStream(opts: { system: string; messages: ChatMsg[] }): 
   model: string;
 }> {
   const ai = getClient();
-  let lastErr: any = null;
-
-  for (const model of modelCandidates()) {
-    for (const withThinking of [true, false]) {
-      try {
-        const stream: any = await ai.models.generateContentStream({
-          model,
-          contents: opts.messages.map((m) => ({ role: m.role, parts: [{ text: m.content }] })),
-          config: buildConfig(model, opts.system, false, withThinking)
-        });
-        const iterator: AsyncIterator<any> = stream[Symbol.asyncIterator]();
-        let first = '';
-        while (!first) {
-          const r = await iterator.next();
-          if (r.done) break;
-          first = (r.value && r.value.text) || '';
-        }
-        if (first) return { first, iterator, model };
-        lastErr = new Error('Réponse vide');
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = String(err?.message || err);
-        if (isFatalForAllModels(msg)) throw mapAiError(err);
-        if (withThinking && /thinking/i.test(msg)) continue;
-        break;
-      }
+  return withModels(async (model, withThinking) => {
+    const stream: any = await ai.models.generateContentStream({
+      model,
+      contents: opts.messages.map((m) => ({ role: m.role, parts: [{ text: m.content }] })),
+      config: buildConfig(model, opts.system, false, withThinking)
+    });
+    const iterator: AsyncIterator<any> = stream[Symbol.asyncIterator]();
+    let first = '';
+    while (!first) {
+      const r = await iterator.next();
+      if (r.done) break;
+      first = (r.value && r.value.text) || '';
     }
-  }
-  throw mapAiError(lastErr);
+    if (!first) throw new Error('Réponse vide');
+    return { first, iterator, model };
+  });
 }
 
 // Limitation simple : au plus `max` appels par `windowMs` pour une même personne
@@ -522,7 +556,7 @@ async function pipeStream(
       if (t) res.write(t);
     }
   } catch (err: any) {
-    const mapped = mapAiError(err);
+    const mapped = mapStreamError(err);
     res.write(`\n[[ERREUR]] ${mapped.message}`);
   }
   res.end();
